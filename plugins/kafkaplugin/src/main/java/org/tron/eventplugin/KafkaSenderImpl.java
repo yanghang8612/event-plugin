@@ -2,34 +2,50 @@ package org.tron.eventplugin;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.HashMap;
-import java.util.Map;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.pf4j.util.StringUtils;
 
 @Slf4j(topic = "event")
 public class KafkaSenderImpl implements AutoCloseable {
+
+  static final String DEFAULT_MAX_REQUEST_SIZE = "16777216";
+  static final long DEFAULT_SYNC_SEND_TIMEOUT_MS = 30_000L;
+  static final String SYNC_SEND_TIMEOUT_CONFIG = "send.timeout.ms";
+  static final String DEFAULT_DELIVERY_TIMEOUT_MS = "30000";
+  static final String DEFAULT_REQUEST_TIMEOUT_MS = "15000";
+  static final String DEFAULT_MAX_BLOCK_MS = "30000";
+  private static final String STRING_SERIALIZER =
+      "org.apache.kafka.common.serialization.StringSerializer";
 
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
   private static KafkaSenderImpl instance = null;
 
   @Setter
   private String serverAddress = "";
+  private String dbConfig = "";
+  private volatile long syncSendTimeoutMs = DEFAULT_SYNC_SEND_TIMEOUT_MS;
   private boolean loaded = false;
 
-  private final Map<Integer, KafkaProducer<String, String>> producerMap = new HashMap<>();
+  private volatile Producer<String, String> producer;
+  private Function<Properties, Producer<String, String>> producerFactory = KafkaProducer::new;
 
   @Getter
   private BlockingQueue<Object> triggerQueue = new LinkedBlockingQueue<>();
@@ -53,7 +69,7 @@ public class KafkaSenderImpl implements AutoCloseable {
   private String justlendTrackerTopic = "";
 
   private Thread triggerProcessThread;
-  private boolean isRunTriggerProcessThread = true;
+  private volatile boolean isRunTriggerProcessThread = true;
 
   public static KafkaSenderImpl getInstance() {
     if (Objects.isNull(instance)) {
@@ -66,287 +82,380 @@ public class KafkaSenderImpl implements AutoCloseable {
     return instance;
   }
 
-  public void init() {
+  public void setDBConfig(String dbConfig) {
+    this.dbConfig = dbConfig == null ? "" : dbConfig;
+  }
+
+  void setProducerFactory(Function<Properties, Producer<String, String>> producerFactory) {
+    this.producerFactory = producerFactory == null ? KafkaProducer::new : producerFactory;
+  }
+
+  void resetForTest() {
+    close();
+    serverAddress = "";
+    dbConfig = "";
+    syncSendTimeoutMs = DEFAULT_SYNC_SEND_TIMEOUT_MS;
+    producerFactory = KafkaProducer::new;
+    triggerQueue.clear();
+    blockTopic = "";
+    transactionTopic = "";
+    contractEventTopic = "";
+    contractLogTopic = "";
+    solidityTopic = "";
+    solidityLogTopic = "";
+    solidityEventTopic = "";
+    blockContractLogTopic = "";
+    trc20TrackerTopic = "";
+    blockErasedTopic = "";
+    transferTrackerTopic = "";
+    freezeTrackerTopic = "";
+    stakeTrackerTopic = "";
+    multiAuthTrackerTopic = "";
+    shieldedTRC20TrackerTopic = "";
+    shieldedSolidityTRC20TrackerTopic = "";
+    justlendTrackerTopic = "";
+  }
+
+  public synchronized void init() {
     if (loaded) {
       return;
     }
 
-    createProducer(EventTopic.BLOCK_TRIGGER.getType());
-    createProducer(EventTopic.TRANSACTION_TRIGGER.getType());
-    createProducer(EventTopic.CONTRACT_LOG_TRIGGER.getType());
-    createProducer(EventTopic.CONTRACT_EVENT_TRIGGER.getType());
-    createProducer(EventTopic.SOLIDITY_TRIGGER.getType());
-    createProducer(EventTopic.SOLIDITY_EVENT.getType());
-    createProducer(EventTopic.SOLIDITY_LOG.getType());
-    createProducer(EventTopic.BLOCK_CONTRACT_LOG_TRIGGER.getType());
-    createProducer(EventTopic.TRC20TRACKER_TRIGGER.getType());
-    createProducer(EventTopic.BLOCK_ERASE_TRIGGER.getType());
-    createProducer(EventTopic.SHIELDED_TRC20TRACKER_TRIGGER.getType());
-    createProducer(EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER.getType());
-    createProducer(EventTopic.TRANSFER_TRACKER_TRIGGER.getType());
-    createProducer(EventTopic.MULTIAUTH_TRACKER_TRIGGER.getType());
-    createProducer(EventTopic.FREEZE_TRACKER_TRIGGER.getType());
-    createProducer(EventTopic.STAKE_TRACKER_TRIGGER.getType());
+    isRunTriggerProcessThread = true;
+    producer = createProducer();
 
-    triggerProcessThread = new Thread(triggerProcessLoop);
+    triggerProcessThread = new Thread(triggerProcessLoop, "kafka-event-trigger-processor");
     triggerProcessThread.start();
     loaded = true;
   }
 
   public void setTopic(int triggerType, String topic) {
-    EventTopic eventTopic = EventTopic.getEventTopicByType(triggerType, topic);
+    String normalizedTopic = topic == null ? "" : topic.trim();
+    EventTopic eventTopic = EventTopic.getEventTopicByType(triggerType, normalizedTopic);
     if (eventTopic == null) {
       log.error("Unknown trigger type {}", triggerType);
       return;
     }
     switch (eventTopic) {
       case BLOCK_TRIGGER:
-        blockTopic = topic;
+        blockTopic = normalizedTopic;
         break;
       case TRANSACTION_TRIGGER:
-        transactionTopic = topic;
+        transactionTopic = normalizedTopic;
         break;
       case CONTRACT_EVENT_TRIGGER:
-        contractEventTopic = topic;
+        contractEventTopic = normalizedTopic;
         break;
       case CONTRACT_LOG_TRIGGER:
-        contractLogTopic = topic;
+        contractLogTopic = normalizedTopic;
         break;
       case SOLIDITY_TRIGGER:
-        solidityTopic = topic;
+        solidityTopic = normalizedTopic;
         break;
       case SOLIDITY_EVENT:
-        solidityEventTopic = topic;
+        solidityEventTopic = normalizedTopic;
         break;
       case SOLIDITY_LOG:
-        solidityLogTopic = topic;
+        solidityLogTopic = normalizedTopic;
         break;
       case BLOCK_CONTRACT_LOG_TRIGGER:
-        blockContractLogTopic = topic;
+        blockContractLogTopic = normalizedTopic;
         break;
       case TRC20TRACKER_TRIGGER:
-        trc20TrackerTopic = topic;
+        trc20TrackerTopic = normalizedTopic;
         break;
       case BLOCK_ERASE_TRIGGER:
-        blockErasedTopic = topic;
+        blockErasedTopic = normalizedTopic;
         break;
       case SHIELDED_TRC20TRACKER_TRIGGER:
-        shieldedTRC20TrackerTopic = topic;
+        shieldedTRC20TrackerTopic = normalizedTopic;
         break;
       case SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER:
-        shieldedSolidityTRC20TrackerTopic = topic;
+        shieldedSolidityTRC20TrackerTopic = normalizedTopic;
         break;
       case TRANSFER_TRACKER_TRIGGER:
       case TRANSFER_TRIGGER:
-        transferTrackerTopic = topic;
+        transferTrackerTopic = normalizedTopic;
         break;
       case MULTIAUTH_TRACKER_TRIGGER:
-        multiAuthTrackerTopic = topic;
+        multiAuthTrackerTopic = normalizedTopic;
         break;
       case FREEZE_TRACKER_TRIGGER:
-        freezeTrackerTopic = topic;
+        freezeTrackerTopic = normalizedTopic;
         break;
       case STAKE_TRACKER_TRIGGER:
-        stakeTrackerTopic = topic;
+        stakeTrackerTopic = normalizedTopic;
         break;
       case JUSTLEND_TRACKER_TRIGGER:
-        justlendTrackerTopic = topic;
+        justlendTrackerTopic = normalizedTopic;
         break;
     }
   }
 
-  private KafkaProducer<String, String> createProducer(int eventType) {
-    KafkaProducer<String, String> producer;
-
-    Thread currentThread = Thread.currentThread();
-    ClassLoader savedClassLoader = currentThread.getContextClassLoader();
-
-    currentThread.setContextClassLoader(null);
-
-    Properties props = new Properties();
-    props.put("acks", "all");
-    props.put("retries", 0);
-    props.put("linger.ms", 1);
-    props.put("bootstrap.servers", this.serverAddress);
-    props.put("key.serializer", "org.apache.kafka.common.serialization.StringSerializer");
-    props.put("value.serializer", "org.apache.kafka.common.serialization.StringSerializer");
-
-    producer = new KafkaProducer<String, String>(props);
-
-    producerMap.put(eventType, producer);
-
-    currentThread.setContextClassLoader(savedClassLoader);
-
-    return producer;
+  long getSyncSendTimeoutMs() {
+    return syncSendTimeoutMs;
   }
 
-  private void printTimestamp(String data) {
-    Date date = new Date();
-    SimpleDateFormat ft = new SimpleDateFormat("hh:mm:ss:SSS");
-    System.out.println(ft.format(date) + ": " + data);
+  Properties buildProducerProperties() {
+    Properties props = new Properties();
+    props.put("acks", "all");
+    props.put("enable.idempotence", "true");
+    props.put("delivery.timeout.ms", DEFAULT_DELIVERY_TIMEOUT_MS);
+    props.put("request.timeout.ms", DEFAULT_REQUEST_TIMEOUT_MS);
+    props.put("max.block.ms", DEFAULT_MAX_BLOCK_MS);
+    props.put("linger.ms", "1");
+    props.put("max.request.size", DEFAULT_MAX_REQUEST_SIZE);
+
+    if (StringUtils.isNotNullOrEmpty(this.dbConfig)) {
+      String trimmed = this.dbConfig.trim();
+      File configFile = new File(trimmed);
+      if (configFile.isFile()) {
+        try (InputStreamReader reader = new InputStreamReader(
+            new FileInputStream(configFile), StandardCharsets.UTF_8)) {
+          props.load(reader);
+        } catch (IOException e) {
+          log.error("Failed to load kafka properties from file {}", trimmed, e);
+        }
+      } else if (trimmed.contains("=")) {
+        String[] entries = trimmed.split(";");
+        for (String entry : entries) {
+          int idx = entry.indexOf('=');
+          if (idx > 0) {
+            String key = entry.substring(0, idx).trim();
+            String value = entry.substring(idx + 1).trim();
+            if (!key.isEmpty() && !value.isEmpty()) {
+              props.put(key, value);
+            }
+          }
+        }
+      } else if (trimmed.endsWith(".properties") || trimmed.startsWith("/")
+          || trimmed.startsWith("./")) {
+        log.error("Kafka properties file does not exist: {}", trimmed);
+      } else {
+        log.debug("Ignoring non-kafka dbConfig string");
+      }
+    }
+
+    // Extract plugin-level sync send timeout (stripped before passing Properties to KafkaProducer).
+    long resolvedTimeoutMs = DEFAULT_SYNC_SEND_TIMEOUT_MS;
+    Object customTimeout = props.remove(SYNC_SEND_TIMEOUT_CONFIG);
+    if (customTimeout != null) {
+      resolvedTimeoutMs = parsePositiveLong(
+          String.valueOf(customTimeout), DEFAULT_SYNC_SEND_TIMEOUT_MS, SYNC_SEND_TIMEOUT_CONFIG);
+    } else if (props.getProperty("delivery.timeout.ms") != null) {
+      resolvedTimeoutMs = parsePositiveLong(
+          props.getProperty("delivery.timeout.ms"),
+          DEFAULT_SYNC_SEND_TIMEOUT_MS,
+          "delivery.timeout.ms");
+    }
+    this.syncSendTimeoutMs = resolvedTimeoutMs;
+
+    if (StringUtils.isNotNullOrEmpty(this.serverAddress)) {
+      props.put("bootstrap.servers", this.serverAddress.trim());
+    }
+    props.putIfAbsent("key.serializer", STRING_SERIALIZER);
+    props.putIfAbsent("value.serializer", STRING_SERIALIZER);
+    return props;
+  }
+
+  private static long parsePositiveLong(String raw, long defaultValue, String keyName) {
+    try {
+      long parsed = Long.parseLong(raw.trim());
+      if (parsed > 0L) {
+        return parsed;
+      }
+      log.warn("Non-positive {} '{}', falling back to {}ms", keyName, raw, defaultValue);
+    } catch (NumberFormatException e) {
+      log.warn("Invalid {} '{}', falling back to {}ms", keyName, raw, defaultValue);
+    }
+    return defaultValue;
+  }
+
+  private Producer<String, String> createProducer() {
+    Thread currentThread = Thread.currentThread();
+    ClassLoader savedClassLoader = currentThread.getContextClassLoader();
+    currentThread.setContextClassLoader(null);
+    try {
+      return producerFactory.apply(buildProducerProperties());
+    } finally {
+      currentThread.setContextClassLoader(savedClassLoader);
+    }
   }
 
   public void sendKafkaRecord(int eventType, String kafkaTopic, Object data) {
-    KafkaProducer<String, String> producer = producerMap.get(eventType);
-    if (Objects.isNull(producer)) {
+    Producer<String, String> activeProducer = this.producer;
+    if (Objects.isNull(activeProducer) || Objects.isNull(data)
+        || StringUtils.isNullOrEmpty(kafkaTopic)) {
       return;
     }
 
-    ProducerRecord<String, String> record = new ProducerRecord(kafkaTopic, data);
+    ProducerRecord<String, String> record = new ProducerRecord<String, String>(
+        kafkaTopic, String.valueOf(data));
     try {
-      producer.send(record, new Callback() {
+      activeProducer.send(record, new Callback() {
         @Override
         public void onCompletion(RecordMetadata metadata, Exception exception) {
-          log.debug("sendKafkaRecord successfully");
+          if (exception != null) {
+            log.error("sendKafkaRecord failed, eventType={}, topic={}",
+                eventType, kafkaTopic, exception);
+          } else if (metadata != null) {
+            log.debug("sendKafkaRecord successfully, topic={}, partition={}, offset={}",
+                metadata.topic(), metadata.partition(), metadata.offset());
+          }
         }
       });
     } catch (Exception e) {
-      log.error("sendKafkaRecord failed", e);
+      log.error("sendKafkaRecord failed, eventType={}, topic={}", eventType, kafkaTopic, e);
+    }
+  }
+
+  public void sendKafkaRecordSync(int eventType, String kafkaTopic, Object data) {
+    if (Objects.isNull(data) || StringUtils.isNullOrEmpty(kafkaTopic)) {
+      return;
+    }
+    Producer<String, String> activeProducer = this.producer;
+    if (Objects.isNull(activeProducer)) {
+      throw new IllegalStateException(
+          "Kafka producer is not initialized for topic " + kafkaTopic);
     }
 
-    printTimestamp((String) data);
+    ProducerRecord<String, String> record = new ProducerRecord<String, String>(
+        kafkaTopic, String.valueOf(data));
+    try {
+      RecordMetadata metadata = activeProducer.send(record)
+          .get(this.syncSendTimeoutMs, TimeUnit.MILLISECONDS);
+      if (metadata != null) {
+        log.debug("sendKafkaRecordSync successfully, topic={}, partition={}, offset={}",
+            metadata.topic(), metadata.partition(), metadata.offset());
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      log.error("sendKafkaRecordSync interrupted, eventType={}, topic={}",
+          eventType, kafkaTopic, e);
+      throw new RuntimeException("Kafka sync send interrupted for topic " + kafkaTopic, e);
+    } catch (Exception e) {
+      log.error("sendKafkaRecordSync failed, eventType={}, topic={}",
+          eventType, kafkaTopic, e);
+      throw new RuntimeException("Kafka sync send failed for topic " + kafkaTopic, e);
+    }
+  }
+
+  private void sendIfTopicConfigured(EventTopic eventTopic, String kafkaTopic, Object data) {
+    if (Objects.isNull(data) || StringUtils.isNullOrEmpty(kafkaTopic)) {
+      return;
+    }
+    sendKafkaRecord(eventTopic.getType(), kafkaTopic, data);
+  }
+
+  private void sendSyncIfTopicConfigured(EventTopic eventTopic, String kafkaTopic, Object data) {
+    if (Objects.isNull(data) || StringUtils.isNullOrEmpty(kafkaTopic)) {
+      return;
+    }
+    sendKafkaRecordSync(eventTopic.getType(), kafkaTopic, data);
   }
 
   public void handleBlockEvent(Object data) {
-    if (blockTopic == null || blockTopic.isEmpty()) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.BLOCK_TRIGGER.getType(), blockTopic, data);
+    sendIfTopicConfigured(EventTopic.BLOCK_TRIGGER, blockTopic, data);
   }
 
   public void handleTransactionTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(transactionTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.TRANSACTION_TRIGGER.getType(), transactionTopic, data);
+    sendIfTopicConfigured(EventTopic.TRANSACTION_TRIGGER, transactionTopic, data);
   }
 
   public void handleContractLogTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(contractLogTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.CONTRACT_LOG_TRIGGER.getType(), contractLogTopic, data);
+    sendIfTopicConfigured(EventTopic.CONTRACT_LOG_TRIGGER, contractLogTopic, data);
   }
 
   public void handleContractEventTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(contractEventTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.CONTRACT_EVENT_TRIGGER.getType(), contractEventTopic, data);
+    sendIfTopicConfigured(EventTopic.CONTRACT_EVENT_TRIGGER, contractEventTopic, data);
   }
 
   public void handleSolidityTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(solidityTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.SOLIDITY_TRIGGER.getType(), solidityTopic, data);
+    sendIfTopicConfigured(EventTopic.SOLIDITY_TRIGGER, solidityTopic, data);
   }
 
   public void handleSolidityLogTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(solidityLogTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.SOLIDITY_LOG.getType(), solidityLogTopic, data);
+    sendIfTopicConfigured(EventTopic.SOLIDITY_LOG, solidityLogTopic, data);
   }
 
   public void handleSolidityEventTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(solidityEventTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.SOLIDITY_EVENT.getType(), solidityEventTopic, data);
+    sendIfTopicConfigured(EventTopic.SOLIDITY_EVENT, solidityEventTopic, data);
   }
 
   public void handleBlockContractLogTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(blockContractLogTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.BLOCK_CONTRACT_LOG_TRIGGER.getType(), blockContractLogTopic,
-            data);
+    sendIfTopicConfigured(EventTopic.BLOCK_CONTRACT_LOG_TRIGGER, blockContractLogTopic, data);
   }
 
   public void handleTrc20Trigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(trc20TrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.TRC20TRACKER_TRIGGER.getType(), trc20TrackerTopic, data);
+    sendIfTopicConfigured(EventTopic.TRC20TRACKER_TRIGGER, trc20TrackerTopic, data);
+  }
+
+  public void handleTrc20TriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.TRC20TRACKER_TRIGGER, trc20TrackerTopic, data);
   }
 
   public void handleBlockEraseTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(blockErasedTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.BLOCK_ERASE_TRIGGER.getType(), blockErasedTopic, data);
+    sendIfTopicConfigured(EventTopic.BLOCK_ERASE_TRIGGER, blockErasedTopic, data);
   }
 
   public void handleTransferTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(transferTrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.TRANSFER_TRACKER_TRIGGER.getType(), transferTrackerTopic,
-            data);
+    sendIfTopicConfigured(EventTopic.TRANSFER_TRACKER_TRIGGER, transferTrackerTopic, data);
+  }
+
+  public void handleTransferTriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.TRANSFER_TRACKER_TRIGGER, transferTrackerTopic, data);
   }
 
   public void handleFreezeTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(freezeTrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.FREEZE_TRACKER_TRIGGER.getType(), freezeTrackerTopic, data);
+    sendIfTopicConfigured(EventTopic.FREEZE_TRACKER_TRIGGER, freezeTrackerTopic, data);
+  }
+
+  public void handleFreezeTriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.FREEZE_TRACKER_TRIGGER, freezeTrackerTopic, data);
   }
 
   public void handleStakeTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(stakeTrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.STAKE_TRACKER_TRIGGER.getType(), stakeTrackerTopic, data);
+    sendIfTopicConfigured(EventTopic.STAKE_TRACKER_TRIGGER, stakeTrackerTopic, data);
+  }
+
+  public void handleStakeTriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.STAKE_TRACKER_TRIGGER, stakeTrackerTopic, data);
   }
 
   public void handleMultiAuthTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(multiAuthTrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.MULTIAUTH_TRACKER_TRIGGER.getType(), multiAuthTrackerTopic,
-            data);
+    sendIfTopicConfigured(EventTopic.MULTIAUTH_TRACKER_TRIGGER, multiAuthTrackerTopic, data);
+  }
+
+  public void handleMultiAuthTriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.MULTIAUTH_TRACKER_TRIGGER, multiAuthTrackerTopic, data);
   }
 
   public void handleShieldedTrc20Trigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(shieldedTRC20TrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.SHIELDED_TRC20TRACKER_TRIGGER.getType(),
-            shieldedTRC20TrackerTopic, data);
+    sendIfTopicConfigured(EventTopic.SHIELDED_TRC20TRACKER_TRIGGER,
+        shieldedTRC20TrackerTopic, data);
+  }
+
+  public void handleShieldedTrc20TriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.SHIELDED_TRC20TRACKER_TRIGGER,
+        shieldedTRC20TrackerTopic, data);
   }
 
   public void handleShieldedTrc20SolidityTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(shieldedSolidityTRC20TrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER.getType(),
-            shieldedSolidityTRC20TrackerTopic, data);
+    sendIfTopicConfigured(EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER,
+        shieldedSolidityTRC20TrackerTopic, data);
+  }
+
+  public void handleShieldedTrc20SolidityTriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER,
+        shieldedSolidityTRC20TrackerTopic, data);
   }
 
   public void handleJustLendTrackerTrigger(Object data) {
-    if (Objects.isNull(data) || Objects.isNull(justlendTrackerTopic)) {
-      return;
-    }
-    KafkaSenderImpl.getInstance()
-        .sendKafkaRecord(EventTopic.JUSTLEND_TRACKER_TRIGGER.getType(), justlendTrackerTopic,
-            data);
+    sendIfTopicConfigured(EventTopic.JUSTLEND_TRACKER_TRIGGER, justlendTrackerTopic, data);
+  }
+
+  public void handleJustLendTrackerTriggerSync(Object data) {
+    sendSyncIfTopicConfigured(EventTopic.JUSTLEND_TRACKER_TRIGGER, justlendTrackerTopic, data);
   }
 
   private final Runnable triggerProcessLoop =
@@ -444,7 +553,7 @@ public class KafkaSenderImpl implements AutoCloseable {
   }
 
   @Override
-  public void close() {
+  public synchronized void close() {
     log.info("Closing KafkaSender...");
     isRunTriggerProcessThread = false;
     if (triggerProcessThread != null) {
@@ -455,9 +564,13 @@ public class KafkaSenderImpl implements AutoCloseable {
         log.warn("Interrupted while waiting for triggerProcessThread to stop");
         Thread.currentThread().interrupt();
       }
+      triggerProcessThread = null;
     }
-    producerMap.values().forEach(KafkaProducer::close);
-    producerMap.clear();
+    if (producer != null) {
+      producer.close();
+      producer = null;
+    }
+    loaded = false;
     log.info("KafkaSender Closed.");
   }
 }

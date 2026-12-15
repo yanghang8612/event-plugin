@@ -22,7 +22,7 @@ public class KafkaEventListener implements IPluginEventListener {
 
   @Override
   public void setDBConfig(String dbConfig) {
-    // empty implementation
+    KafkaSenderImpl.getInstance().setDBConfig(dbConfig);
   }
 
   @Override
@@ -88,42 +88,71 @@ public class KafkaEventListener implements IPluginEventListener {
 
   @Override
   public void handleTRC20Event(Object data) {
-    offer(data);
+    if (containsTopic(data, EventTopic.TRC20TRACKER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleTrc20TriggerSync(data);
+    }
   }
 
   @Override
   public void handleFreezeBalanceEvent(Object data) {
-    offer(data);
+    if (containsTopic(data, EventTopic.FREEZE_TRACKER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleFreezeTriggerSync(data);
+    }
   }
 
   @Override
   public void handleStakeBalanceEvent(Object data) {
-    offer(data);
+    if (containsTopic(data, EventTopic.STAKE_TRACKER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleStakeTriggerSync(data);
+    }
   }
 
   @Override
   public void handleShieldedTRC20Event(Object data) {
-    offer(data);
+    if (containsTopic(data, EventTopic.SHIELDED_TRC20TRACKER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleShieldedTrc20TriggerSync(data);
+    } else if (containsTopic(data, EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleShieldedTrc20SolidityTriggerSync(data);
+    }
   }
 
   @Override
   public void handleTransferEvent(Object data) {
-    offer(data);
+    if (containsTopic(data, EventTopic.TRANSFER_TRACKER_TRIGGER, EventTopic.TRANSFER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleTransferTriggerSync(data);
+    }
   }
 
   @Override
   public void handleMultiAuthTrigger(Object data) {
-    offer(data);
+    if (containsTopic(data, EventTopic.MULTIAUTH_TRACKER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleMultiAuthTriggerSync(data);
+    }
   }
 
   @Override
   public void handleJustLendTrackerTrigger(Object data) {
-    offer(data);
+    if (containsTopic(data, EventTopic.JUSTLEND_TRACKER_TRIGGER)) {
+      KafkaSenderImpl.getInstance().handleJustLendTrackerTriggerSync(data);
+    }
   }
 
   private void offer(Object data) {
     if (Objects.nonNull(data)) {
       KafkaSenderImpl.getInstance().getTriggerQueue().offer(data);
     }
+  }
+
+  private boolean containsTopic(Object data, EventTopic... eventTopics) {
+    if (Objects.isNull(data)) {
+      return false;
+    }
+    String triggerData = String.valueOf(data);
+    for (EventTopic eventTopic : eventTopics) {
+      if (triggerData.contains(eventTopic.getName())) {
+        return true;
+      }
+    }
+    return false;
   }
 }
