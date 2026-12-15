@@ -7,6 +7,8 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.BlockingQueue;
@@ -32,11 +34,12 @@ public class KafkaSenderImpl implements AutoCloseable {
   static final String DEFAULT_DELIVERY_TIMEOUT_MS = "30000";
   static final String DEFAULT_REQUEST_TIMEOUT_MS = "15000";
   static final String DEFAULT_MAX_BLOCK_MS = "30000";
+  static final long DEFAULT_CLOSE_TIMEOUT_SECONDS = 10L;
   private static final String STRING_SERIALIZER =
       "org.apache.kafka.common.serialization.StringSerializer";
 
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-  private static KafkaSenderImpl instance = null;
+  private static volatile KafkaSenderImpl instance = null;
 
   @Setter
   private String serverAddress = "";
@@ -214,25 +217,37 @@ public class KafkaSenderImpl implements AutoCloseable {
             new FileInputStream(configFile), StandardCharsets.UTF_8)) {
           props.load(reader);
         } catch (IOException e) {
-          log.error("Failed to load kafka properties from file {}", trimmed, e);
+          throw new IllegalStateException(
+              "Failed to load kafka properties from file: " + trimmed, e);
         }
       } else if (trimmed.contains("=")) {
         String[] entries = trimmed.split(";");
-        for (String entry : entries) {
-          int idx = entry.indexOf('=');
-          if (idx > 0) {
-            String key = entry.substring(0, idx).trim();
-            String value = entry.substring(idx + 1).trim();
-            if (!key.isEmpty() && !value.isEmpty()) {
-              props.put(key, value);
-            }
+        for (String rawEntry : entries) {
+          String entry = rawEntry.trim();
+          if (entry.isEmpty()) {
+            continue;
           }
+          int idx = entry.indexOf('=');
+          if (idx <= 0) {
+            throw new IllegalArgumentException(
+                "Invalid inline kafka dbConfig entry: '" + entry + "'");
+          }
+          String key = entry.substring(0, idx).trim();
+          String value = entry.substring(idx + 1).trim();
+          if (key.isEmpty() || value.isEmpty()) {
+            throw new IllegalArgumentException(
+                "Invalid inline kafka dbConfig entry: '" + entry + "'");
+          }
+          props.put(key, value);
         }
       } else if (trimmed.endsWith(".properties") || trimmed.startsWith("/")
-          || trimmed.startsWith("./")) {
-        log.error("Kafka properties file does not exist: {}", trimmed);
+          || trimmed.startsWith("./") || trimmed.startsWith("../")
+          || trimmed.contains("/") || trimmed.contains("\\")) {
+        throw new IllegalArgumentException("Kafka properties file does not exist: " + trimmed);
+      } else if (trimmed.contains("|")) {
+        log.warn("Ignoring legacy pipe-delimited dbConfig for Kafka plugin");
       } else {
-        log.debug("Ignoring non-kafka dbConfig string");
+        throw new IllegalArgumentException("Unrecognized kafka dbConfig format: " + trimmed);
       }
     }
 
@@ -241,12 +256,10 @@ public class KafkaSenderImpl implements AutoCloseable {
     Object customTimeout = props.remove(SYNC_SEND_TIMEOUT_CONFIG);
     if (customTimeout != null) {
       resolvedTimeoutMs = parsePositiveLong(
-          String.valueOf(customTimeout), DEFAULT_SYNC_SEND_TIMEOUT_MS, SYNC_SEND_TIMEOUT_CONFIG);
+          String.valueOf(customTimeout), SYNC_SEND_TIMEOUT_CONFIG);
     } else if (props.getProperty("delivery.timeout.ms") != null) {
       resolvedTimeoutMs = parsePositiveLong(
-          props.getProperty("delivery.timeout.ms"),
-          DEFAULT_SYNC_SEND_TIMEOUT_MS,
-          "delivery.timeout.ms");
+          props.getProperty("delivery.timeout.ms"), "delivery.timeout.ms");
     }
     this.syncSendTimeoutMs = resolvedTimeoutMs;
 
@@ -255,20 +268,62 @@ public class KafkaSenderImpl implements AutoCloseable {
     }
     props.putIfAbsent("key.serializer", STRING_SERIALIZER);
     props.putIfAbsent("value.serializer", STRING_SERIALIZER);
+    validateProducerProperties(props);
     return props;
   }
 
-  private static long parsePositiveLong(String raw, long defaultValue, String keyName) {
+  private static void validateProducerProperties(Properties props) {
+    String acks = props.getProperty("acks", "").trim().toLowerCase(Locale.ROOT);
+    if (!"all".equals(acks) && !"-1".equals(acks)) {
+      throw new IllegalArgumentException(
+          "Kafka sync durability requires acks=all or -1, got: '" + acks + "'");
+    }
+    String idempotence =
+        props.getProperty("enable.idempotence", "").trim().toLowerCase(Locale.ROOT);
+    if (!"true".equals(idempotence)) {
+      throw new IllegalArgumentException(
+          "Kafka sync durability requires enable.idempotence=true, got: '" + idempotence + "'");
+    }
+    String retriesRaw = props.getProperty("retries");
+    if (retriesRaw != null) {
+      long retries = parsePositiveLong(retriesRaw, "retries");
+      if (retries > Integer.MAX_VALUE) {
+        throw new IllegalArgumentException("Kafka retries out of int range: " + retriesRaw);
+      }
+    }
+    String inFlightRaw = props.getProperty("max.in.flight.requests.per.connection");
+    if (inFlightRaw != null) {
+      long inFlight = parsePositiveLong(inFlightRaw, "max.in.flight.requests.per.connection");
+      if (inFlight > 5L) {
+        throw new IllegalArgumentException(
+            "Kafka idempotence requires max.in.flight.requests.per.connection <= 5, got: "
+                + inFlightRaw);
+      }
+    }
+    String keySerializer = props.getProperty("key.serializer", "").trim();
+    String valueSerializer = props.getProperty("value.serializer", "").trim();
+    if (!STRING_SERIALIZER.equals(keySerializer) || !STRING_SERIALIZER.equals(valueSerializer)) {
+      throw new IllegalArgumentException(
+          "Kafka plugin requires StringSerializer for key and value, got key="
+              + keySerializer + ", value=" + valueSerializer);
+    }
+  }
+
+  private static long parsePositiveLong(String raw, String keyName) {
+    if (raw == null || raw.trim().isEmpty()) {
+      throw new IllegalArgumentException("Empty numeric value for kafka config: " + keyName);
+    }
     try {
       long parsed = Long.parseLong(raw.trim());
       if (parsed > 0L) {
         return parsed;
       }
-      log.warn("Non-positive {} '{}', falling back to {}ms", keyName, raw, defaultValue);
+      throw new IllegalArgumentException(
+          "Kafka config " + keyName + " must be positive, got: '" + raw + "'");
     } catch (NumberFormatException e) {
-      log.warn("Invalid {} '{}', falling back to {}ms", keyName, raw, defaultValue);
+      throw new IllegalArgumentException(
+          "Invalid numeric kafka config " + keyName + ": '" + raw + "'", e);
     }
-    return defaultValue;
   }
 
   private Producer<String, String> createProducer() {
@@ -310,8 +365,13 @@ public class KafkaSenderImpl implements AutoCloseable {
   }
 
   public void sendKafkaRecordSync(int eventType, String kafkaTopic, Object data) {
-    if (Objects.isNull(data) || StringUtils.isNullOrEmpty(kafkaTopic)) {
-      return;
+    if (Objects.isNull(data) || String.valueOf(data).trim().isEmpty()) {
+      throw new IllegalArgumentException(
+          "Kafka sync event payload is empty for eventType=" + eventType);
+    }
+    if (StringUtils.isNullOrEmpty(kafkaTopic)) {
+      throw new IllegalStateException(
+          "Kafka topic is not configured for eventType=" + eventType);
     }
     Producer<String, String> activeProducer = this.producer;
     if (Objects.isNull(activeProducer)) {
@@ -348,8 +408,13 @@ public class KafkaSenderImpl implements AutoCloseable {
   }
 
   private void sendSyncIfTopicConfigured(EventTopic eventTopic, String kafkaTopic, Object data) {
-    if (Objects.isNull(data) || StringUtils.isNullOrEmpty(kafkaTopic)) {
-      return;
+    if (Objects.isNull(data) || String.valueOf(data).trim().isEmpty()) {
+      throw new IllegalArgumentException(
+          "Kafka sync event payload is empty for " + eventTopic.getName());
+    }
+    if (StringUtils.isNullOrEmpty(kafkaTopic)) {
+      throw new IllegalStateException(
+          "Kafka topic is not configured for " + eventTopic.getName());
     }
     sendKafkaRecordSync(eventTopic.getType(), kafkaTopic, data);
   }
@@ -566,11 +631,15 @@ public class KafkaSenderImpl implements AutoCloseable {
       }
       triggerProcessThread = null;
     }
-    if (producer != null) {
-      producer.close();
-      producer = null;
+    Producer<String, String> activeProducer = this.producer;
+    try {
+      if (activeProducer != null) {
+        activeProducer.close(Duration.ofSeconds(DEFAULT_CLOSE_TIMEOUT_SECONDS));
+      }
+    } finally {
+      this.producer = null;
+      this.loaded = false;
     }
-    loaded = false;
     log.info("KafkaSender Closed.");
   }
 }

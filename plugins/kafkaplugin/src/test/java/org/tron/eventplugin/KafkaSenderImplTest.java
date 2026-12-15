@@ -141,13 +141,20 @@ public class KafkaSenderImplTest {
   }
 
   @Test
-  public void testEmptyAndUnconfiguredTopicsDoNotEmitRecords() throws Exception {
+  public void testEmptyAndUnconfiguredTopicsBehavior() throws Exception {
+    listener.setTopic(EventTopic.BLOCK_TRIGGER.getType(), "");
     listener.setTopic(EventTopic.JUSTLEND_TRACKER_TRIGGER.getType(), "");
     listener.setTopic(EventTopic.BLOCK_CONTRACT_LOG_TRIGGER.getType(), "active.bcl");
     listener.start();
 
-    listener.handleJustLendTrackerTrigger("{\"triggerName\":\"justLendTracker\",\"id\":1}");
-    listener.handleTransferEvent("{\"triggerName\":\"transferTracker\",\"id\":2}");
+    // Custom sync trackers fail fast when their topic is empty or unconfigured
+    assertThrows(IllegalStateException.class,
+        () -> listener.handleJustLendTrackerTrigger("{\"triggerName\":\"justLendTracker\",\"id\":1}"));
+    assertThrows(IllegalStateException.class,
+        () -> listener.handleTransferEvent("{\"triggerName\":\"transferTracker\",\"id\":2}"));
+
+    // Standard async triggers without configured topic remain skipped
+    listener.handleBlockEvent("{\"triggerName\":\"blockTrigger\",\"id\":0}");
     listener.handleBlockContractLogTrigger(
         "{\"triggerName\":\"blockContractLogTrigger\",\"id\":3}");
 
@@ -196,19 +203,38 @@ public class KafkaSenderImplTest {
     assertEquals("SASL_PLAINTEXT", fileProps.getProperty("security.protocol"));
     assertEquals("33554432", fileProps.getProperty("max.request.size"));
 
-    // Mongo-style db|user|pass string should be safely ignored
+    // Legacy Mongo-style db|user|pass string is ignored with warning
     listener.setDBConfig("eventlog|tron|password|2");
     Properties mongoStyleProps = sender.buildProducerProperties();
     assertEquals(KafkaSenderImpl.DEFAULT_MAX_REQUEST_SIZE,
         mongoStyleProps.getProperty("max.request.size"));
     assertFalse(mongoStyleProps.containsKey("security.protocol"));
 
-    // Non-existent .properties file path should not crash and keeps default max.request.size
+    // Non-existent .properties file path must fail fast
     listener.setDBConfig(new File(temporaryFolder.getRoot(), "missing.properties").getAbsolutePath());
-    Properties missingFileProps = sender.buildProducerProperties();
-    assertEquals(KafkaSenderImpl.DEFAULT_MAX_REQUEST_SIZE,
-        missingFileProps.getProperty("max.request.size"));
-    assertFalse(missingFileProps.containsKey("security.protocol"));
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
+
+    // Malformed inline entry, invalid send.timeout.ms, and weak durability configs must fail fast
+    listener.setDBConfig("compression.type=lz4;malformed_entry");
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
+
+    listener.setDBConfig("send.timeout.ms=0");
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
+
+    listener.setDBConfig("acks=0;enable.idempotence=false");
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
+
+    listener.setDBConfig("enable.idempotence=false");
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
+
+    listener.setDBConfig("retries=0");
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
+
+    listener.setDBConfig("max.in.flight.requests.per.connection=6");
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
+
+    listener.setDBConfig("value.serializer=org.apache.kafka.common.serialization.ByteArraySerializer");
+    assertThrows(IllegalArgumentException.class, sender::buildProducerProperties);
   }
 
   @Test
@@ -270,6 +296,22 @@ public class KafkaSenderImplTest {
     RuntimeException timeoutEx = assertThrows(RuntimeException.class,
         () -> listener.handleTransferEvent("{\"triggerName\":\"transferTracker\",\"id\":3}"));
     assertTrue(timeoutEx.getCause() instanceof TimeoutException);
+  }
+
+  @Test
+  public void testStrictPayloadValidationOnCustomSyncHandlers() {
+    listener.setTopic(EventTopic.TRANSFER_TRACKER_TRIGGER.getType(), "transfer.topic");
+    listener.setTopic(EventTopic.SHIELDED_TRC20TRACKER_TRIGGER.getType(), "shielded.topic");
+    listener.setTopic(
+        EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER.getType(), "shielded.solidity.topic");
+    listener.start();
+
+    assertThrows(IllegalArgumentException.class, () -> listener.handleTransferEvent(null));
+    assertThrows(IllegalArgumentException.class, () -> listener.handleTransferEvent("   "));
+    assertThrows(IllegalArgumentException.class,
+        () -> listener.handleShieldedTRC20Event("{\"triggerName\":\"unknownTracker\"}"));
+    assertThrows(IllegalArgumentException.class,
+        () -> listener.handleShieldedTRC20Event("not-json"));
   }
 
   private void waitForSentCount(int expectedCount) throws InterruptedException {

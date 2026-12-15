@@ -1,11 +1,16 @@
 package org.tron.eventplugin;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
 import java.util.Objects;
 import org.pf4j.Extension;
 import org.tron.common.logsfilter.IPluginEventListener;
 
 @Extension
 public class KafkaEventListener implements IPluginEventListener {
+
+  private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
   @Override
   public void setServerAddress(String address) {
@@ -88,53 +93,51 @@ public class KafkaEventListener implements IPluginEventListener {
 
   @Override
   public void handleTRC20Event(Object data) {
-    if (containsTopic(data, EventTopic.TRC20TRACKER_TRIGGER)) {
-      KafkaSenderImpl.getInstance().handleTrc20TriggerSync(data);
-    }
+    requireNonBlankPayload(data, EventTopic.TRC20TRACKER_TRIGGER.getName());
+    KafkaSenderImpl.getInstance().handleTrc20TriggerSync(data);
   }
 
   @Override
   public void handleFreezeBalanceEvent(Object data) {
-    if (containsTopic(data, EventTopic.FREEZE_TRACKER_TRIGGER)) {
-      KafkaSenderImpl.getInstance().handleFreezeTriggerSync(data);
-    }
+    requireNonBlankPayload(data, EventTopic.FREEZE_TRACKER_TRIGGER.getName());
+    KafkaSenderImpl.getInstance().handleFreezeTriggerSync(data);
   }
 
   @Override
   public void handleStakeBalanceEvent(Object data) {
-    if (containsTopic(data, EventTopic.STAKE_TRACKER_TRIGGER)) {
-      KafkaSenderImpl.getInstance().handleStakeTriggerSync(data);
-    }
+    requireNonBlankPayload(data, EventTopic.STAKE_TRACKER_TRIGGER.getName());
+    KafkaSenderImpl.getInstance().handleStakeTriggerSync(data);
   }
 
   @Override
   public void handleShieldedTRC20Event(Object data) {
-    if (containsTopic(data, EventTopic.SHIELDED_TRC20TRACKER_TRIGGER)) {
+    String triggerName = extractTriggerName(data);
+    if (EventTopic.SHIELDED_TRC20TRACKER_TRIGGER.getName().equals(triggerName)) {
       KafkaSenderImpl.getInstance().handleShieldedTrc20TriggerSync(data);
-    } else if (containsTopic(data, EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER)) {
+    } else if (EventTopic.SHIELDED_TRC20SOLIDITYTRACKER_TRIGGER.getName().equals(triggerName)) {
       KafkaSenderImpl.getInstance().handleShieldedTrc20SolidityTriggerSync(data);
+    } else {
+      throw new IllegalArgumentException(
+          "Unsupported shieldedTRC20 triggerName: '" + triggerName + "'");
     }
   }
 
   @Override
   public void handleTransferEvent(Object data) {
-    if (containsTopic(data, EventTopic.TRANSFER_TRACKER_TRIGGER, EventTopic.TRANSFER_TRIGGER)) {
-      KafkaSenderImpl.getInstance().handleTransferTriggerSync(data);
-    }
+    requireNonBlankPayload(data, EventTopic.TRANSFER_TRACKER_TRIGGER.getName());
+    KafkaSenderImpl.getInstance().handleTransferTriggerSync(data);
   }
 
   @Override
   public void handleMultiAuthTrigger(Object data) {
-    if (containsTopic(data, EventTopic.MULTIAUTH_TRACKER_TRIGGER)) {
-      KafkaSenderImpl.getInstance().handleMultiAuthTriggerSync(data);
-    }
+    requireNonBlankPayload(data, EventTopic.MULTIAUTH_TRACKER_TRIGGER.getName());
+    KafkaSenderImpl.getInstance().handleMultiAuthTriggerSync(data);
   }
 
   @Override
   public void handleJustLendTrackerTrigger(Object data) {
-    if (containsTopic(data, EventTopic.JUSTLEND_TRACKER_TRIGGER)) {
-      KafkaSenderImpl.getInstance().handleJustLendTrackerTriggerSync(data);
-    }
+    requireNonBlankPayload(data, EventTopic.JUSTLEND_TRACKER_TRIGGER.getName());
+    KafkaSenderImpl.getInstance().handleJustLendTrackerTriggerSync(data);
   }
 
   private void offer(Object data) {
@@ -143,16 +146,31 @@ public class KafkaEventListener implements IPluginEventListener {
     }
   }
 
-  private boolean containsTopic(Object data, EventTopic... eventTopics) {
+  private static String requireNonBlankPayload(Object data, String expectedEvent) {
     if (Objects.isNull(data)) {
-      return false;
+      throw new IllegalArgumentException("Event payload is null for " + expectedEvent);
     }
     String triggerData = String.valueOf(data);
-    for (EventTopic eventTopic : eventTopics) {
-      if (triggerData.contains(eventTopic.getName())) {
-        return true;
-      }
+    if (triggerData.trim().isEmpty()) {
+      throw new IllegalArgumentException("Event payload is blank for " + expectedEvent);
     }
-    return false;
+    return triggerData;
+  }
+
+  private static String extractTriggerName(Object data) {
+    String triggerData = requireNonBlankPayload(data, "shieldedTRC20");
+    try {
+      JsonNode root = OBJECT_MAPPER.readTree(triggerData);
+      if (root == null || !root.isObject()) {
+        throw new IllegalArgumentException("Expected JSON object payload for shieldedTRC20");
+      }
+      JsonNode triggerNameNode = root.get("triggerName");
+      if (triggerNameNode == null || triggerNameNode.isNull()) {
+        throw new IllegalArgumentException("Missing triggerName field in shieldedTRC20 payload");
+      }
+      return triggerNameNode.asText();
+    } catch (IOException e) {
+      throw new IllegalArgumentException("Failed to parse shieldedTRC20 JSON payload", e);
+    }
   }
 }
